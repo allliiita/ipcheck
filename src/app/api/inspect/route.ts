@@ -89,16 +89,34 @@ export async function GET(request: NextRequest) {
 
   const proxyHeaderFindings: ProxyHeaderFinding[] = [];
 
+  const hostHeader = (request.headers.get("host") ?? "").toLowerCase();
+
   for (const rule of PROXY_HEADER_RULES) {
     const val = request.headers.get(rule.header);
-    if (val) {
-      proxyHeaderFindings.push({
-        name: rule.header,
-        value: val,
-        severity: rule.severity,
-        reason: rule.reason,
-      });
+    if (!val) continue;
+
+    // Vercel's own Edge Router injects a signed RFC 7239 Forwarded header
+    // (e.g. "for=1.2.3.4;host=xxx.vercel.app;proto=https;sig=...;exp=...").
+    // Do not flag Vercel's single-hop platform header as an upstream proxy leak.
+    if (rule.header === "forwarded") {
+      const forMatches = Array.from(val.matchAll(/for=([^;,\s]+)/gi)).map((m) =>
+        m[1].replace(/^"|"$/g, "")
+      );
+      const isVercelSigned =
+        /sig=/i.test(val) &&
+        /exp=\d+/i.test(val) &&
+        (!hostHeader || val.toLowerCase().includes(`host=${hostHeader}`));
+      if (isVercelSigned && forMatches.length <= 1) {
+        continue;
+      }
     }
+
+    proxyHeaderFindings.push({
+      name: rule.header,
+      value: val,
+      severity: rule.severity,
+      reason: rule.reason,
+    });
   }
 
   // On Vercel, a clean direct request typically has a single IP in x-forwarded-for.

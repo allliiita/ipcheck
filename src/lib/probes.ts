@@ -162,43 +162,61 @@ export async function runPublicIpProbe(
   };
 }
 
-function randomSubdomain(): string {
-  const bytes = new Uint8Array(8);
+function randomNumericId(): string {
+  const bytes = new Uint32Array(2);
   if (typeof crypto !== "undefined" && crypto.getRandomValues) {
     crypto.getRandomValues(bytes);
   } else {
-    for (let i = 0; i < bytes.length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
+    bytes[0] = Math.floor(Math.random() * 1e9);
+    bytes[1] = Math.floor(Math.random() * 1e9);
   }
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  const num = (bytes[0] % 900000000) + 100000000;
+  return String(num);
 }
 
 export async function runDnsLeakProbe(
   exitCountryCode: string | null
 ): Promise<DnsLeakResult> {
   const resolversMap = new Map<string, DnsResolverEntry>();
-  let ednsClientSubnet: { ip: string; geo: string } | null = null;
+  const ednsClientSubnet: { ip: string; geo: string } | null = null;
   let fakeIpSuspected = false;
 
-  // Query two randomized subdomains on edns.ip-api.com to observe recursive DNS resolvers
-  const ednsProbes = [0, 1].map(async () => {
-    const sub = randomSubdomain();
-    const res = await fetchWithTimeout(
-      `https://${sub}.edns.ip-api.com/json`,
-      {},
-      5000
+  // Trigger real browser/OS DNS lookups for 3 unique subdomains under bash.ws,
+  // then query the observed recursive DNS resolvers via our /api/dnsleak proxy.
+  const probeId = randomNumericId();
+  const dnsTriggerPromise = (async () => {
+    await Promise.allSettled(
+      [1, 2, 3].map((idx) =>
+        fetchWithTimeout(
+          `https://${idx}.${probeId}.bash.ws/`,
+          { mode: "no-cors" },
+          2200
+        )
+      )
     );
-    if (!res || !res.ok) return null;
+    await new Promise((r) => setTimeout(r, 450));
+    const res = await fetchWithTimeout(
+      `/api/dnsleak?id=${encodeURIComponent(probeId)}`,
+      {},
+      5500
+    );
+    if (!res || !res.ok) return [];
     try {
-      return (await res.json()) as {
-        dns?: { ip?: string; geo?: string };
-        edns?: { ip?: string; geo?: string };
+      const data = (await res.json()) as {
+        entries?: Array<{
+          ip?: string;
+          country?: string;
+          country_name?: string;
+          asn?: string;
+          org?: string;
+          type?: string;
+        }>;
       };
+      return Array.isArray(data.entries) ? data.entries : [];
     } catch {
-      return null;
+      return [];
     }
-  });
+  })();
 
   // Check Cloudflare trace & DoH availability in parallel
   const cfTracePromise = (async () => {
@@ -228,55 +246,34 @@ export async function runDnsLeakProbe(
     return Boolean(res && res.ok);
   })();
 
-  const [ednsResults, cfTrace, dohReachable] = await Promise.all([
-    Promise.all(ednsProbes),
+  const [bashEntries, cfTrace, dohReachable] = await Promise.all([
+    dnsTriggerPromise,
     cfTracePromise,
     dohPromise,
   ]);
 
-  for (const data of ednsResults) {
-    if (!data) continue;
-    if (data.dns?.ip) {
-      if (isFakeIpAddress(data.dns.ip)) {
-        fakeIpSuspected = true;
-      }
-      if (!resolversMap.has(data.dns.ip)) {
-        resolversMap.set(data.dns.ip, {
-          ip: data.dns.ip,
-          geo: data.dns.geo ?? "Unknown",
-          countryCode: null,
-          org: null,
-          source: "edns.ip-api.com",
-        });
-      }
+  for (const item of bashEntries) {
+    if (item.type !== "dns" || !item.ip) continue;
+    if (isFakeIpAddress(item.ip)) {
+      fakeIpSuspected = true;
     }
-    if (data.edns?.ip) {
-      if (isFakeIpAddress(data.edns.ip)) {
-        fakeIpSuspected = true;
-      }
-      ednsClientSubnet = {
-        ip: data.edns.ip,
-        geo: data.edns.geo ?? "Unknown",
-      };
+    if (!resolversMap.has(item.ip)) {
+      const cc = item.country ? item.country.toUpperCase() : null;
+      const org = item.asn || item.org || null;
+      const geoLabel = [item.country_name, cc ? `(${cc})` : "", org ? `· ${org}` : ""]
+        .filter(Boolean)
+        .join(" ");
+      resolversMap.set(item.ip, {
+        ip: item.ip,
+        geo: geoLabel || "Unknown",
+        countryCode: cc,
+        org,
+        source: "bash.ws",
+      });
     }
   }
 
-  // Enrich discovered resolver IPs with /api/geo for accurate countryCode and org
-  const resolverList = Array.from(resolversMap.values());
-  const enrichedResolvers = await Promise.all(
-    resolverList.map(async (entry) => {
-      const geo = await fetchGeoInfo(entry.ip);
-      return {
-        ...entry,
-        countryCode: geo?.countryCode ?? null,
-        org: geo?.org ?? geo?.isp ?? null,
-        geo:
-          geo?.country && geo?.org
-            ? `${geo.country} (${geo.countryCode}) · ${geo.org}`
-            : entry.geo,
-      };
-    })
-  );
+  const enrichedResolvers = Array.from(resolversMap.values());
 
   let countryMismatch = false;
   if (exitCountryCode && enrichedResolvers.length > 0) {
